@@ -15,15 +15,15 @@ before the text is pasted. Nothing ever leaves your machine.
 ## Install
 
 ```sh
-git clone <repo-url> && cd wispr-local
+git clone https://github.com/ceelew/wispr-local && cd wispr-local
 python3.12 -m venv .venv
 .venv/bin/pip install -e .
 ```
 
-Or, once hosted on GitHub, without cloning:
+Or without cloning, using [uv](https://docs.astral.sh/uv/):
 
 ```sh
-uv tool install git+https://github.com/<owner>/wispr-local
+uv tool install git+https://github.com/ceelew/wispr-local
 ```
 
 First run downloads the models (~3 GB total, cached in `~/.cache/huggingface`).
