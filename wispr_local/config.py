@@ -22,6 +22,13 @@ dictionary = [
     "Redis",
 ]
 
+# Push-to-talk key(s). Options: fn, right_cmd, right_option, right_shift,
+# right_ctrl, f13, f14, f15, f16, f17, f18, f19.
+# Most third-party EXTERNAL keyboards handle Fn internally and never send it
+# to macOS — add a second key that yours does send, e.g.:
+#   hotkey = ["fn", "right_cmd"]
+hotkey = "fn"
+
 # Set false to inject raw ASR output without the LLM cleanup pass.
 cleanup = true
 
@@ -37,6 +44,7 @@ sounds = true
 @dataclass
 class Config:
     dictionary: list[str] = field(default_factory=list)
+    hotkey: str | list[str] = "fn"
     cleanup: bool = True
     sounds: bool = True
     asr_model: str | None = None

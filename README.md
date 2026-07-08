@@ -54,6 +54,11 @@ First run downloads the models (~3 GB total, cached in `~/.cache/huggingface`).
 
 - `dictionary` — names and jargon you use often; the cleanup model snaps
   near-miss transcriptions to these exact spellings
+- `hotkey` — push-to-talk key(s): `fn`, `right_cmd`, `right_option`,
+  `right_shift`, `right_ctrl`, or `f13`–`f19`. Accepts a list to enable
+  several at once (e.g. `["fn", "right_cmd"]`). Note: most third-party
+  external keyboards handle Fn in firmware and never send it to macOS —
+  use `right_cmd` or an F-key for those
 - `cleanup` / `sounds` — feature toggles
 - `asr_model` / `cleanup_model` — Hugging Face model overrides
 

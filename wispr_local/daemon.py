@@ -36,8 +36,26 @@ from AppKit import NSSound
 
 from . import asr, cleanup, config, injector
 
-FN_KEYCODE = 63
-MIN_AUDIO_SECONDS = 0.3  # ignore accidental Fn taps
+MIN_AUDIO_SECONDS = 0.3  # ignore accidental hotkey taps
+
+# Push-to-talk key options. Modifier keys ("flags") arrive as flagsChanged
+# events; regular keys arrive as keyDown/keyUp. Note: on most third-party
+# external keyboards the Fn key is handled inside the keyboard firmware and
+# never reaches macOS — use right_cmd or an F-key there instead.
+KEYMAP = {
+    "fn": (63, "flags", Quartz.kCGEventFlagMaskSecondaryFn),
+    "right_cmd": (54, "flags", Quartz.kCGEventFlagMaskCommand),
+    "right_option": (61, "flags", Quartz.kCGEventFlagMaskAlternate),
+    "right_shift": (60, "flags", Quartz.kCGEventFlagMaskShift),
+    "right_ctrl": (62, "flags", Quartz.kCGEventFlagMaskControl),
+    "f13": (105, "key", None),
+    "f14": (107, "key", None),
+    "f15": (113, "key", None),
+    "f16": (106, "key", None),
+    "f17": (64, "key", None),
+    "f18": (79, "key", None),
+    "f19": (80, "key", None),
+}
 
 
 class Recorder:
@@ -83,7 +101,8 @@ class Recorder:
 
 
 class Daemon:
-    def __init__(self, model, llm=None, dictionary=None, sounds: bool = True):
+    def __init__(self, model, llm=None, dictionary=None, sounds: bool = True,
+                 hotkeys: list[str] | None = None):
         self.model = model
         self.llm = llm
         self.dictionary = dictionary or []
@@ -91,7 +110,12 @@ class Daemon:
         self.sounds = sounds
         self.jobs: queue.Queue[str] = queue.Queue()
         self.audio_jobs: queue.Queue[np.ndarray] = queue.Queue()
-        self.fn_is_down = False
+        # keycode -> (name, kind, flag mask) for each configured hotkey
+        self.watch = {
+            KEYMAP[name][0]: (name, KEYMAP[name][1], KEYMAP[name][2])
+            for name in (hotkeys or ["fn"])
+        }
+        self.held_keycode: int | None = None
         threading.Thread(target=self._control_worker, daemon=True).start()
         threading.Thread(target=self._process_worker, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
@@ -138,20 +162,25 @@ class Daemon:
             injector.inject_text(text)
 
     def _watchdog(self) -> None:
-        """Backstop for lost Fn-release events. Under heavy model load the
-        event tap can be disabled by macOS just as Fn is released; the release
-        is then never delivered and the mic would stay open. Poll the physical
-        key state and force-stop if the key is actually up."""
+        """Backstop for lost key-release events. Under heavy model load the
+        event tap can be disabled by macOS just as the hotkey is released; the
+        release is then never delivered and the mic would stay open. Poll the
+        physical key state and force-stop if the key is actually up."""
         while True:
             time.sleep(0.3)
-            if self.fn_is_down or self.recorder.active:
-                flags = Quartz.CGEventSourceFlagsState(
-                    Quartz.kCGEventSourceStateHIDSystemState
-                )
-                if not flags & Quartz.kCGEventFlagMaskSecondaryFn:
-                    self.fn_is_down = False
-                    print("⚠ missed Fn release; watchdog stopping mic", file=sys.stderr)
-                    self.jobs.put("stop")
+            keycode = self.held_keycode
+            if keycode is None:
+                continue
+            name, kind, mask = self.watch[keycode]
+            hid = Quartz.kCGEventSourceStateHIDSystemState
+            if kind == "flags":
+                released = not (Quartz.CGEventSourceFlagsState(hid) & mask)
+            else:
+                released = not Quartz.CGEventSourceKeyState(hid, keycode)
+            if released:
+                self.held_keycode = None
+                print(f"⚠ missed {name} release; watchdog stopping mic", file=sys.stderr)
+                self.jobs.put("stop")
 
     # -- event tap ------------------------------------------------------
 
@@ -166,23 +195,40 @@ class Daemon:
         keycode = Quartz.CGEventGetIntegerValueField(
             event, Quartz.kCGKeyboardEventKeycode
         )
-        if keycode == FN_KEYCODE:
-            flags = Quartz.CGEventGetFlags(event)
-            down = bool(flags & Quartz.kCGEventFlagMaskSecondaryFn)
-            if down and not self.fn_is_down:
-                self.fn_is_down = True
-                self.jobs.put("start")
-            elif not down and self.fn_is_down:
-                self.fn_is_down = False
-                self.jobs.put("stop")
+        entry = self.watch.get(keycode)
+        if entry is None:
+            return event
+        name, kind, mask = entry
+        if kind == "flags" and event_type == Quartz.kCGEventFlagsChanged:
+            down = bool(Quartz.CGEventGetFlags(event) & mask)
+        elif kind == "key" and event_type == Quartz.kCGEventKeyDown:
+            if Quartz.CGEventGetIntegerValueField(
+                event, Quartz.kCGKeyboardEventAutorepeat
+            ):
+                return event
+            down = True
+        elif kind == "key" and event_type == Quartz.kCGEventKeyUp:
+            down = False
+        else:
+            return event
+        if down and self.held_keycode is None:
+            self.held_keycode = keycode
+            self.jobs.put("start")
+        elif not down and self.held_keycode == keycode:
+            self.held_keycode = None
+            self.jobs.put("stop")
         return event
 
     def run(self) -> None:
+        mask = Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged)
+        if any(kind == "key" for _, kind, _ in self.watch.values()):
+            mask |= Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+            mask |= Quartz.CGEventMaskBit(Quartz.kCGEventKeyUp)
         self._tap = Quartz.CGEventTapCreate(
             Quartz.kCGSessionEventTap,
             Quartz.kCGHeadInsertEventTap,
             Quartz.kCGEventTapOptionListenOnly,
-            Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged),
+            mask,
             self._on_event,
             None,
         )
@@ -197,7 +243,8 @@ class Daemon:
             Quartz.CFRunLoopGetCurrent(), source, Quartz.kCFRunLoopCommonModes
         )
         Quartz.CGEventTapEnable(self._tap, True)
-        print("Ready. Hold Fn to dictate, Ctrl+C to quit.", file=sys.stderr)
+        keys = " or ".join(name for name, _, _ in self.watch.values())
+        print(f"Ready. Hold {keys} to dictate, Ctrl+C to quit.", file=sys.stderr)
         try:
             Quartz.CFRunLoopRun()
         except KeyboardInterrupt:
@@ -219,6 +266,10 @@ def main() -> None:
     parser.add_argument("--raw", action="store_true", help="skip the LLM cleanup pass")
     parser.add_argument("--model", help="ASR model id (default from config)")
     parser.add_argument("--cleanup-model", help="cleanup LLM id (default from config)")
+    parser.add_argument(
+        "--hotkey",
+        help=f"comma-separated push-to-talk key(s); options: {', '.join(KEYMAP)}",
+    )
     args = parser.parse_args()
 
     if args.test_inject:
@@ -226,6 +277,14 @@ def main() -> None:
         return
 
     cfg = config.load()
+
+    hotkeys = args.hotkey.split(",") if args.hotkey else cfg.hotkey
+    if isinstance(hotkeys, str):
+        hotkeys = [hotkeys]
+    hotkeys = [h.strip() for h in hotkeys]
+    unknown = [h for h in hotkeys if h not in KEYMAP]
+    if unknown:
+        sys.exit(f"Unknown hotkey(s) {unknown}; options: {', '.join(KEYMAP)}")
 
     print("Loading ASR model...", file=sys.stderr)
     model = asr.load_model(args.model or cfg.asr_model or asr.DEFAULT_MODEL)
@@ -238,7 +297,9 @@ def main() -> None:
         cleanup.warm_up(llm)
 
     sounds = cfg.sounds and not args.no_sound
-    Daemon(model, llm=llm, dictionary=cfg.dictionary, sounds=sounds).run()
+    Daemon(
+        model, llm=llm, dictionary=cfg.dictionary, sounds=sounds, hotkeys=hotkeys
+    ).run()
 
 
 if __name__ == "__main__":
