@@ -1,0 +1,83 @@
+# wispr-local
+
+Local, private, push-to-talk dictation for macOS: **hold the Fn key, speak,
+release** — cleaned-up text appears at your cursor in whatever app is focused.
+Everything runs on-device (Apple Silicon / MLX): stutters, filler words, and
+self-corrections ("Tuesday — no wait, Wednesday") are fixed by a local LLM
+before the text is pasted. Nothing ever leaves your machine.
+
+## Requirements
+
+- Apple Silicon Mac (M1 or later; 16 GB RAM recommended — models use ~4 GB)
+- macOS 14+
+- Python 3.11+ (`brew install python@3.12` if needed)
+
+## Install
+
+```sh
+git clone <repo-url> && cd wispr-local
+python3.12 -m venv .venv
+.venv/bin/pip install -e .
+```
+
+Or, once hosted on GitHub, without cloning:
+
+```sh
+uv tool install git+https://github.com/<owner>/wispr-local
+```
+
+First run downloads the models (~3 GB total, cached in `~/.cache/huggingface`).
+
+## One-time macOS setup
+
+1. System Settings > Keyboard > "Press globe key to" → **Do Nothing**
+   (stops macOS opening the emoji picker / built-in dictation on Fn)
+2. System Settings > Privacy & Security — add your terminal app to:
+   - **Input Monitoring** (to see the Fn key)
+   - **Accessibility** (to post the paste keystroke)
+   - **Microphone** (prompted automatically on first recording)
+
+   Quit and reopen your terminal after granting these.
+
+## Use
+
+```sh
+.venv/bin/wispr-local               # hold Fn anywhere to dictate
+.venv/bin/wispr-local --raw         # skip the LLM cleanup pass
+.venv/bin/wispr-local --test-inject # verify paste injection alone
+.venv/bin/wispr-local-transcribe    # mic -> transcript in the terminal (no injection)
+```
+
+## Configure
+
+`~/.config/wispr-local/config.toml` (created on first run):
+
+- `dictionary` — names and jargon you use often; the cleanup model snaps
+  near-miss transcriptions to these exact spellings
+- `cleanup` / `sounds` — feature toggles
+- `asr_model` / `cleanup_model` — Hugging Face model overrides
+
+## How it works
+
+| Stage | Implementation |
+|---|---|
+| Hotkey | Quartz event tap on `flagsChanged`, keycode 63 (Fn), listen-only |
+| Audio | sounddevice (CoreAudio), 16 kHz mono, buffered while Fn is held |
+| ASR | Parakeet TDT 0.6b v3 via parakeet-mlx, fed in-memory arrays (no ffmpeg) |
+| Cleanup | Qwen3-4B-Instruct 4-bit via mlx-lm: fillers, stutters, self-corrections, punctuation; short utterances bypass it; suspicious output falls back to raw |
+| Injection | Clipboard + synthetic Cmd+V, clipboard restored after; refuses secure input fields (passwords) |
+
+## Roadmap
+
+- [x] M1 — pipeline proof (record → Parakeet → text)
+- [x] M2 — Fn-key daemon + paste injection into any app
+- [x] M3 — LLM cleanup pass (disfluencies, self-corrections)
+- [x] M4a — installable package, config file, personal dictionary
+- [ ] M4b — menu bar UI, recording indicator, launch at login, per-app tone
+- [ ] M5 — native Swift .app, signed & notarized
+
+## Development notes
+
+- MLX needs Metal GPU access — it will not run in headless/sandboxed sessions.
+- `transformers` is pinned `>=5,<5.13`: mlx-lm 0.31.3 crashes on import with
+  5.13 (AutoTokenizer.register incompatibility).

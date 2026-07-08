@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wispr-local"
+version = "0.1.0"
+description = "Local push-to-talk dictation for macOS: hold Fn, speak, get cleaned-up text at your cursor. Fully on-device."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "parakeet-mlx>=0.5.2",
+    "sounddevice>=0.5",
+    "pyobjc-framework-Cocoa",
+    "pyobjc-framework-Quartz",
+    "mlx-lm>=0.31",
+    # mlx-lm 0.31.3 crashes on import with transformers 5.13
+    # (AutoTokenizer.register incompatibility); 5.12 works with everything.
+    "transformers>=5,<5.13",
+]
+
+[project.scripts]
+wispr-local = "wispr_local.daemon:main"
+wispr-local-transcribe = "wispr_local.dictate:main"
