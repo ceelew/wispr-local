@@ -77,6 +77,10 @@ class Recorder:
                 return np.zeros(0, dtype=np.float32)
             return np.concatenate(self._chunks)[:, 0]
 
+    @property
+    def active(self) -> bool:
+        return self._stream is not None
+
 
 class Daemon:
     def __init__(self, model, llm=None, dictionary=None, sounds: bool = True):
@@ -86,8 +90,11 @@ class Daemon:
         self.recorder = Recorder()
         self.sounds = sounds
         self.jobs: queue.Queue[str] = queue.Queue()
+        self.audio_jobs: queue.Queue[np.ndarray] = queue.Queue()
         self.fn_is_down = False
-        threading.Thread(target=self._worker, daemon=True).start()
+        threading.Thread(target=self._control_worker, daemon=True).start()
+        threading.Thread(target=self._process_worker, daemon=True).start()
+        threading.Thread(target=self._watchdog, daemon=True).start()
 
     def _play(self, name: str) -> None:
         if self.sounds:
@@ -95,7 +102,9 @@ class Daemon:
             if sound:
                 sound.play()
 
-    def _worker(self) -> None:
+    def _control_worker(self) -> None:
+        """Opens/closes the mic. Kept separate from transcription so the mic
+        always stops instantly, even mid-transcription of a previous take."""
         while True:
             job = self.jobs.get()
             if job == "start":
@@ -103,23 +112,46 @@ class Daemon:
                 self._play("Pop")
                 print("● recording...", file=sys.stderr)
             elif job == "stop":
+                if not self.recorder.active:
+                    continue
                 audio = self.recorder.stop()
                 self._play("Bottle")
                 duration = len(audio) / asr.SAMPLE_RATE
                 if duration < MIN_AUDIO_SECONDS:
                     print("○ too short, ignored", file=sys.stderr)
                     continue
-                text = asr.transcribe_array(self.model, audio, verbose=True)
-                if not text:
-                    print("○ heard nothing", file=sys.stderr)
-                    continue
-                print(f"raw  → {text}", file=sys.stderr)
-                if self.llm is not None:
-                    text = cleanup.clean(
-                        self.llm, text, dictionary=self.dictionary, verbose=True
-                    )
-                    print(f"clean→ {text}", file=sys.stderr)
-                injector.inject_text(text)
+                self.audio_jobs.put(audio)
+
+    def _process_worker(self) -> None:
+        while True:
+            audio = self.audio_jobs.get()
+            text = asr.transcribe_array(self.model, audio, verbose=True)
+            if not text:
+                print("○ heard nothing", file=sys.stderr)
+                continue
+            print(f"raw  → {text}", file=sys.stderr)
+            if self.llm is not None:
+                text = cleanup.clean(
+                    self.llm, text, dictionary=self.dictionary, verbose=True
+                )
+                print(f"clean→ {text}", file=sys.stderr)
+            injector.inject_text(text)
+
+    def _watchdog(self) -> None:
+        """Backstop for lost Fn-release events. Under heavy model load the
+        event tap can be disabled by macOS just as Fn is released; the release
+        is then never delivered and the mic would stay open. Poll the physical
+        key state and force-stop if the key is actually up."""
+        while True:
+            time.sleep(0.3)
+            if self.fn_is_down or self.recorder.active:
+                flags = Quartz.CGEventSourceFlagsState(
+                    Quartz.kCGEventSourceStateHIDSystemState
+                )
+                if not flags & Quartz.kCGEventFlagMaskSecondaryFn:
+                    self.fn_is_down = False
+                    print("⚠ missed Fn release; watchdog stopping mic", file=sys.stderr)
+                    self.jobs.put("stop")
 
     # -- event tap ------------------------------------------------------
 
@@ -128,6 +160,7 @@ class Daemon:
             Quartz.kCGEventTapDisabledByTimeout,
             Quartz.kCGEventTapDisabledByUserInput,
         ):
+            print("[tap] disabled by macOS (slow callback); re-enabling", file=sys.stderr)
             Quartz.CGEventTapEnable(self._tap, True)
             return event
         keycode = Quartz.CGEventGetIntegerValueField(
