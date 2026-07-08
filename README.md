@@ -42,11 +42,26 @@ First run downloads the models (~3 GB total, cached in `~/.cache/huggingface`).
 ## Use
 
 ```sh
-.venv/bin/wispr-local               # hold Fn anywhere to dictate
-.venv/bin/wispr-local --raw         # skip the LLM cleanup pass
-.venv/bin/wispr-local --test-inject # verify paste injection alone
-.venv/bin/wispr-local-transcribe    # mic -> transcript in the terminal (no injection)
+.venv/bin/wispr-local                  # menu bar app; hold your hotkey to dictate
+.venv/bin/wispr-local --no-ui          # bare daemon, no menu bar
+.venv/bin/wispr-local --raw            # skip the LLM cleanup pass
+.venv/bin/wispr-local --test-inject    # verify paste injection alone
+.venv/bin/wispr-local --install-login  # start automatically at login (launchd)
+.venv/bin/wispr-local-transcribe       # mic -> transcript in the terminal (no injection)
 ```
+
+The menu bar icon shows state (🎙 idle, 🔴 recording, ✏️ writing, ⏸ paused)
+with pause/resume and config shortcuts; a floating pill appears at the bottom
+of the screen while the mic is hot. `--install-login` prints the extra
+one-time permission grants the launchd-run daemon needs (they attach to the
+Python binary rather than your terminal).
+
+Latency: fluent utterances skip the LLM entirely (the personal dictionary is
+still applied literally), and the LLM's static prompt prefix is KV-cached at
+startup, cutting the cleanup pass from ~1.8s to ~0.7s when it does run. The
+cleanup model is also told which app you're dictating into, so tone follows
+context (casual in Slack, conventional in email, no trailing period in
+terminals) — set `app_context = false` to disable.
 
 ## Configure
 
@@ -78,8 +93,9 @@ First run downloads the models (~3 GB total, cached in `~/.cache/huggingface`).
 - [x] M2 — Fn-key daemon + paste injection into any app
 - [x] M3 — LLM cleanup pass (disfluencies, self-corrections)
 - [x] M4a — installable package, config file, personal dictionary
-- [ ] M4b — menu bar UI, recording indicator, launch at login, per-app tone
-- [ ] M5 — native Swift .app, signed & notarized
+- [x] M4b — menu bar UI, recording indicator, launch at login, per-app tone,
+      fluency fast-path, LLM prompt caching
+- [ ] M5 — streaming ASR during key-hold; native Swift .app, signed & notarized
 
 ## Development notes
 

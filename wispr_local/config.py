@@ -35,6 +35,13 @@ cleanup = true
 # Audio cues on recording start/stop.
 sounds = true
 
+# Floating "Recording" pill at the bottom of the screen while the mic is hot.
+indicator = true
+
+# Tell the cleanup model which app you're dictating into so tone matches
+# (casual in Slack, conventional in email, no trailing period in terminals).
+app_context = true
+
 # Model overrides (Hugging Face ids). Leave commented for the defaults.
 # asr_model = "mlx-community/parakeet-tdt-0.6b-v3"
 # cleanup_model = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
@@ -47,6 +54,8 @@ class Config:
     hotkey: str | list[str] = "fn"
     cleanup: bool = True
     sounds: bool = True
+    indicator: bool = True
+    app_context: bool = True
     asr_model: str | None = None
     cleanup_model: str | None = None
 

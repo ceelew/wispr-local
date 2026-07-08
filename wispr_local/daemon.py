@@ -32,7 +32,7 @@ import time
 import numpy as np
 import Quartz
 import sounddevice as sd
-from AppKit import NSSound
+from AppKit import NSSound, NSWorkspace
 
 from . import asr, cleanup, config, injector
 
@@ -101,13 +101,17 @@ class Recorder:
 
 
 class Daemon:
-    def __init__(self, model, llm=None, dictionary=None, sounds: bool = True,
-                 hotkeys: list[str] | None = None):
+    def __init__(self, model, cleaner=None, sounds: bool = True,
+                 hotkeys: list[str] | None = None, app_context: bool = True,
+                 on_state=None):
         self.model = model
-        self.llm = llm
-        self.dictionary = dictionary or []
+        self.cleaner = cleaner
         self.recorder = Recorder()
         self.sounds = sounds
+        self.app_context = app_context
+        self.on_state = on_state  # callback(state) — may be called from any thread
+        self.paused = False
+        self.current_app: str | None = None
         self.jobs: queue.Queue[str] = queue.Queue()
         self.audio_jobs: queue.Queue[np.ndarray] = queue.Queue()
         # keycode -> (name, kind, flag mask) for each configured hotkey
@@ -126,14 +130,32 @@ class Daemon:
             if sound:
                 sound.play()
 
+    def _set_state(self, state: str) -> None:
+        if self.on_state:
+            self.on_state(state)
+
+    def toggle_pause(self) -> bool:
+        self.paused = not self.paused
+        if self.paused:
+            self.held_keycode = None
+            self.jobs.put("stop")
+            self._set_state("paused")
+        else:
+            self._set_state("idle")
+        return self.paused
+
     def _control_worker(self) -> None:
         """Opens/closes the mic. Kept separate from transcription so the mic
         always stops instantly, even mid-transcription of a previous take."""
         while True:
             job = self.jobs.get()
             if job == "start":
+                if self.app_context:
+                    front = NSWorkspace.sharedWorkspace().frontmostApplication()
+                    self.current_app = front.localizedName() if front else None
                 self.recorder.start()
                 self._play("Pop")
+                self._set_state("recording")
                 print("● recording...", file=sys.stderr)
             elif job == "stop":
                 if not self.recorder.active:
@@ -143,23 +165,29 @@ class Daemon:
                 duration = len(audio) / asr.SAMPLE_RATE
                 if duration < MIN_AUDIO_SECONDS:
                     print("○ too short, ignored", file=sys.stderr)
+                    self._set_state("paused" if self.paused else "idle")
                     continue
+                self._set_state("writing")
                 self.audio_jobs.put(audio)
 
     def _process_worker(self) -> None:
         while True:
             audio = self.audio_jobs.get()
-            text = asr.transcribe_array(self.model, audio, verbose=True)
-            if not text:
-                print("○ heard nothing", file=sys.stderr)
-                continue
-            print(f"raw  → {text}", file=sys.stderr)
-            if self.llm is not None:
-                text = cleanup.clean(
-                    self.llm, text, dictionary=self.dictionary, verbose=True
-                )
-                print(f"clean→ {text}", file=sys.stderr)
-            injector.inject_text(text)
+            try:
+                text = asr.transcribe_array(self.model, audio, verbose=True)
+                if not text:
+                    print("○ heard nothing", file=sys.stderr)
+                    continue
+                print(f"raw  → {text}", file=sys.stderr)
+                if self.cleaner is not None:
+                    text = self.cleaner.clean(
+                        text, app=self.current_app, verbose=True
+                    )
+                    print(f"clean→ {text}", file=sys.stderr)
+                injector.inject_text(text)
+            finally:
+                if self.audio_jobs.empty() and not self.recorder.active:
+                    self._set_state("paused" if self.paused else "idle")
 
     def _watchdog(self) -> None:
         """Backstop for lost key-release events. Under heavy model load the
@@ -192,6 +220,8 @@ class Daemon:
             print("[tap] disabled by macOS (slow callback); re-enabling", file=sys.stderr)
             Quartz.CGEventTapEnable(self._tap, True)
             return event
+        if self.paused:
+            return event
         keycode = Quartz.CGEventGetIntegerValueField(
             event, Quartz.kCGKeyboardEventKeycode
         )
@@ -219,7 +249,8 @@ class Daemon:
             self.jobs.put("stop")
         return event
 
-    def run(self) -> None:
+    def install_tap(self) -> None:
+        """Create the event tap on the current (main) thread's run loop."""
         mask = Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged)
         if any(kind == "key" for _, kind, _ in self.watch.values()):
             mask |= Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
@@ -235,8 +266,8 @@ class Daemon:
         if self._tap is None:
             sys.exit(
                 "Could not create the keyboard event tap.\n"
-                "Grant your terminal Input Monitoring in System Settings > "
-                "Privacy & Security, then run again."
+                "Grant Input Monitoring to the process running wispr-local in "
+                "System Settings > Privacy & Security, then run again."
             )
         source = Quartz.CFMachPortCreateRunLoopSource(None, self._tap, 0)
         Quartz.CFRunLoopAddSource(
@@ -244,7 +275,10 @@ class Daemon:
         )
         Quartz.CGEventTapEnable(self._tap, True)
         keys = " or ".join(name for name, _, _ in self.watch.values())
-        print(f"Ready. Hold {keys} to dictate, Ctrl+C to quit.", file=sys.stderr)
+        print(f"Ready. Hold {keys} to dictate.", file=sys.stderr)
+
+    def run_headless(self) -> None:
+        self.install_tap()
         try:
             Quartz.CFRunLoopRun()
         except KeyboardInterrupt:
@@ -270,7 +304,18 @@ def main() -> None:
         "--hotkey",
         help=f"comma-separated push-to-talk key(s); options: {', '.join(KEYMAP)}",
     )
+    parser.add_argument("--no-ui", action="store_true", help="run without the menu bar app")
+    parser.add_argument("--install-login", action="store_true",
+                        help="install a LaunchAgent so wispr-local starts at login")
+    parser.add_argument("--uninstall-login", action="store_true",
+                        help="remove the launch-at-login agent")
     args = parser.parse_args()
+
+    if args.install_login or args.uninstall_login:
+        from . import login
+
+        login.uninstall() if args.uninstall_login else login.install()
+        return
 
     if args.test_inject:
         test_inject()
@@ -290,16 +335,29 @@ def main() -> None:
     model = asr.load_model(args.model or cfg.asr_model or asr.DEFAULT_MODEL)
     asr.warm_up(model)
 
-    llm = None
+    cleaner = None
     if cfg.cleanup and not args.raw:
         print("Loading cleanup model...", file=sys.stderr)
-        llm = cleanup.load_llm(args.cleanup_model or cfg.cleanup_model or cleanup.DEFAULT_LLM)
-        cleanup.warm_up(llm)
+        cleaner = cleanup.Cleaner(
+            args.cleanup_model or cfg.cleanup_model or cleanup.DEFAULT_LLM,
+            dictionary=cfg.dictionary,
+        )
+        cleaner.warm_up()
 
     sounds = cfg.sounds and not args.no_sound
-    Daemon(
-        model, llm=llm, dictionary=cfg.dictionary, sounds=sounds, hotkeys=hotkeys
-    ).run()
+    daemon = Daemon(
+        model,
+        cleaner=cleaner,
+        sounds=sounds,
+        hotkeys=hotkeys,
+        app_context=cfg.app_context,
+    )
+    if args.no_ui:
+        daemon.run_headless()
+    else:
+        from . import ui
+
+        ui.run_app(daemon, indicator=cfg.indicator)
 
 
 if __name__ == "__main__":
