@@ -124,7 +124,8 @@ class StatusApp(rumps.App):
         item.title = "Resume dictation" if paused else "Pause dictation"
 
     def _open_config(self, _item) -> None:
-        subprocess.Popen(["open", str(CONFIG_PATH)])
+        # .toml has no registered app on stock macOS; -t forces the text editor
+        subprocess.Popen(["open", "-t", str(CONFIG_PATH)])
 
 
 def run_app(daemon, indicator: bool = True) -> None:
