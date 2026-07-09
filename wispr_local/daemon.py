@@ -28,6 +28,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 
 import numpy as np
 import Quartz
@@ -88,12 +89,23 @@ class Recorder:
         with self._lock:
             if self._stream is None:
                 return np.zeros(0, dtype=np.float32)
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+            stream, self._stream = self._stream, None
+            try:
+                stream.stop()
+            finally:
+                # close() must run even if stop() throws — an open stream
+                # is a stuck microphone.
+                stream.close()
             if not self._chunks:
                 return np.zeros(0, dtype=np.float32)
             return np.concatenate(self._chunks)[:, 0]
+
+    def abort(self) -> None:
+        """Last-resort mic shutdown; never raises."""
+        try:
+            self.stop()
+        except Exception:
+            traceback.print_exc()
 
     @property
     def active(self) -> bool:
@@ -146,29 +158,38 @@ class Daemon:
 
     def _control_worker(self) -> None:
         """Opens/closes the mic. Kept separate from transcription so the mic
-        always stops instantly, even mid-transcription of a previous take."""
+        always stops instantly, even mid-transcription of a previous take.
+        Survives exceptions — a dead control thread would strand the mic open."""
         while True:
             job = self.jobs.get()
-            if job == "start":
-                if self.app_context:
-                    front = NSWorkspace.sharedWorkspace().frontmostApplication()
-                    self.current_app = front.localizedName() if front else None
-                self.recorder.start()
-                self._play("Pop")
-                self._set_state("recording")
-                print("● recording...", file=sys.stderr)
-            elif job == "stop":
-                if not self.recorder.active:
-                    continue
-                audio = self.recorder.stop()
-                self._play("Bottle")
-                duration = len(audio) / asr.SAMPLE_RATE
-                if duration < MIN_AUDIO_SECONDS:
-                    print("○ too short, ignored", file=sys.stderr)
-                    self._set_state("paused" if self.paused else "idle")
-                    continue
-                self._set_state("writing")
-                self.audio_jobs.put(audio)
+            try:
+                self._handle_control(job)
+            except Exception:
+                traceback.print_exc()
+                self.recorder.abort()
+                self._set_state("paused" if self.paused else "idle")
+
+    def _handle_control(self, job: str) -> None:
+        if job == "start":
+            if self.app_context:
+                front = NSWorkspace.sharedWorkspace().frontmostApplication()
+                self.current_app = front.localizedName() if front else None
+            self.recorder.start()
+            self._play("Pop")
+            self._set_state("recording")
+            print("● recording...", file=sys.stderr)
+        elif job == "stop":
+            if not self.recorder.active:
+                return
+            audio = self.recorder.stop()
+            self._play("Bottle")
+            duration = len(audio) / asr.SAMPLE_RATE
+            if duration < MIN_AUDIO_SECONDS:
+                print("○ too short, ignored", file=sys.stderr)
+                self._set_state("paused" if self.paused else "idle")
+                return
+            self._set_state("writing")
+            self.audio_jobs.put(audio)
 
     def _process_worker(self) -> None:
         while True:
@@ -185,6 +206,9 @@ class Daemon:
                     )
                     print(f"clean→ {text}", file=sys.stderr)
                 injector.inject_text(text)
+            except Exception:
+                # Keep the pipeline alive; one bad utterance must not kill it.
+                traceback.print_exc()
             finally:
                 if self.audio_jobs.empty() and not self.recorder.active:
                     self._set_state("paused" if self.paused else "idle")
@@ -194,11 +218,31 @@ class Daemon:
         event tap can be disabled by macOS just as the hotkey is released; the
         release is then never delivered and the mic would stay open. Poll the
         physical key state and force-stop if the key is actually up."""
+        orphan_ticks = 0
         while True:
             time.sleep(0.3)
             keycode = self.held_keycode
             if keycode is None:
+                # No key held. If the mic is still open, the control thread
+                # missed or failed a stop — give it two ticks, then close the
+                # mic directly (bypassing the queue in case that thread died).
+                if self.recorder.active:
+                    orphan_ticks += 1
+                    if orphan_ticks >= 2:
+                        orphan_ticks = 0
+                        print("⚠ mic open with no key held; force-closing",
+                              file=sys.stderr)
+                        audio = self.recorder.stop()
+                        self._play("Bottle")
+                        if len(audio) / asr.SAMPLE_RATE >= MIN_AUDIO_SECONDS:
+                            self._set_state("writing")
+                            self.audio_jobs.put(audio)
+                        else:
+                            self._set_state("paused" if self.paused else "idle")
+                else:
+                    orphan_ticks = 0
                 continue
+            orphan_ticks = 0
             name, kind, mask = self.watch[keycode]
             hid = Quartz.kCGEventSourceStateHIDSystemState
             if kind == "flags":
