@@ -63,6 +63,11 @@ cleanup model is also told which app you're dictating into, so tone follows
 context (casual in Slack, conventional in email, no trailing period in
 terminals) — set `app_context = false` to disable.
 
+> **No menu bar icon?** On notched MacBooks, macOS silently hides menu bar
+> icons that don't fit, and newly launched apps sit closest to the notch.
+> Hold ⌘ and drag other icons leftward to make room — positions persist.
+> Dictation works either way; the icon is only for pause/config/quit.
+
 ## Configure
 
 `~/.config/wispr-local/config.toml` (created on first run):
